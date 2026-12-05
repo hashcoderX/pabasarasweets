@@ -14,9 +14,12 @@ class SalesPolicy
 {
     public const DEFAULT_MAX_DISCOUNT_PERCENT = 10.0;
 
+    /** Cleared when an admin changes the limit in System settings, so it applies at once. */
+    public const CACHE_KEY = 'sales_policy_max_discount';
+
     public static function maxDiscountPercent(): float
     {
-        return Cache::remember('sales_policy_max_discount', 60, function () {
+        return Cache::remember(self::CACHE_KEY, 60, function () {
             $value = SystemSetting::query()->where('key', 'sales_max_discount_percent')->value('value');
 
             return is_numeric($value) ? max(0.0, min(100.0, (float) $value)) : self::DEFAULT_MAX_DISCOUNT_PERCENT;

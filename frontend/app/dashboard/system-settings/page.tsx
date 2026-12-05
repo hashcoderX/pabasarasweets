@@ -58,6 +58,9 @@ export default function SystemSettingsPage() {
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [systemEnabled, setSystemEnabled] = useState(true);
+  const [maxDiscountPercent, setMaxDiscountPercent] = useState('10');
+  const [savedMaxDiscountPercent, setSavedMaxDiscountPercent] = useState(10);
+  const [discountSaving, setDiscountSaving] = useState(false);
   const [companyName, setCompanyName] = useState('');
   const [companyLogoUrl, setCompanyLogoUrl] = useState('');
   const [logoLoading, setLogoLoading] = useState(false);
@@ -196,6 +199,11 @@ export default function SystemSettingsPage() {
       });
 
       setSystemEnabled(Boolean(res?.data?.system_enabled));
+      const limit = Number(res?.data?.sales_max_discount_percent);
+      if (Number.isFinite(limit)) {
+        setSavedMaxDiscountPercent(limit);
+        setMaxDiscountPercent(String(limit));
+      }
     } catch (error) {
       console.error('Error fetching system settings:', error);
       showAlertModal('Load Failed', 'Failed to load system settings.');
@@ -283,6 +291,49 @@ export default function SystemSettingsPage() {
     } finally {
       setSaving(false);
     }
+  };
+
+  const parsedMaxDiscount = maxDiscountPercent.trim() === '' ? NaN : Number(maxDiscountPercent);
+  const maxDiscountValid = Number.isFinite(parsedMaxDiscount) && parsedMaxDiscount >= 0 && parsedMaxDiscount <= 100;
+  const maxDiscountChanged = maxDiscountValid && parsedMaxDiscount !== savedMaxDiscountPercent;
+
+  const saveMaxDiscount = async () => {
+    try {
+      setDiscountSaving(true);
+      const res = await axios.put(
+        '/api/system-settings',
+        { sales_max_discount_percent: parsedMaxDiscount },
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      const saved = Number(res?.data?.sales_max_discount_percent ?? parsedMaxDiscount);
+      setSavedMaxDiscountPercent(saved);
+      setMaxDiscountPercent(String(saved));
+      showAlertModal(
+        'Discount Limit Updated',
+        `Staff can now give up to ${saved}% discount without a manager. Larger discounts need a manager or admin.`
+      );
+    } catch (error: unknown) {
+      console.error('Error updating discount limit:', error);
+      const apiMessage = (error as { response?: { data?: { message?: string } } })?.response?.data?.message;
+      showAlertModal('Update Failed', String(apiMessage || 'Failed to update the discount limit.'));
+    } finally {
+      setDiscountSaving(false);
+    }
+  };
+
+  const requestMaxDiscountConfirmation = () => {
+    if (!maxDiscountValid) {
+      showAlertModal('Invalid Value', 'Enter a discount limit between 0 and 100.');
+      return;
+    }
+    showConfirmModal(
+      'Confirm Discount Limit',
+      `Change the sales discount limit from ${savedMaxDiscountPercent}% to ${parsedMaxDiscount}%? This applies to distribution invoices and outlet POS sales straight away.`,
+      () => {
+        void saveMaxDiscount();
+      },
+      'Yes, Save'
+    );
   };
 
   const downloadDatabaseBackup = async () => {
@@ -449,7 +500,7 @@ export default function SystemSettingsPage() {
         <div className="flex flex-wrap items-start justify-between gap-4 pb-6">
           <div>
             <h1 className="text-2xl font-semibold tracking-tight">System settings</h1>
-            <p className="mt-1 text-sm text-stone-500">Sign-in access, backups and housekeeping for the whole system.</p>
+            <p className="mt-1 text-sm text-stone-500">Sign-in access, sales discount limit, backups and housekeeping for the whole system.</p>
           </div>
           <button type="button" onClick={() => router.push('/dashboard')} className={secondaryButton}>
             Back to dashboard
@@ -501,6 +552,81 @@ export default function SystemSettingsPage() {
               </button>
               <button type="button" onClick={requestSaveConfirmation} disabled={loading || saving} className={primaryButton}>
                 {saving ? 'Saving…' : 'Save'}
+              </button>
+            </div>
+          </div>
+        </section>
+
+        {/* Sales discount limit */}
+        <section className={sectionClass}>
+          <div>
+            <h2 className="text-sm font-semibold">Sales discount limit</h2>
+            <p className="mt-1 text-sm text-stone-500">
+              The largest discount staff can give below an item&apos;s selling price, per line or on the whole bill. Managers,
+              supervisors, accounts, directors and admins can always go past it.
+            </p>
+          </div>
+
+          <div className={panelClass}>
+            {loading ? (
+              <p className="px-5 py-4 text-sm text-stone-500">Loading current setting…</p>
+            ) : (
+              <div className="flex flex-col gap-3 px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
+                <div>
+                  <label htmlFor="max-discount-percent" className="text-sm font-medium">
+                    Maximum discount without approval
+                  </label>
+                  <p className="mt-0.5 text-sm text-stone-500">
+                    Applies to distribution invoices and outlet POS sales. Currently {savedMaxDiscountPercent}%.
+                  </p>
+                </div>
+                <div className="flex shrink-0 items-center gap-2">
+                  <input
+                    id="max-discount-percent"
+                    type="number"
+                    inputMode="decimal"
+                    min={0}
+                    max={100}
+                    step={0.5}
+                    value={maxDiscountPercent}
+                    onChange={(e) => setMaxDiscountPercent(e.target.value)}
+                    aria-invalid={!maxDiscountValid}
+                    className={`w-24 rounded-md border px-3 py-2 text-right text-sm focus:outline-none focus:ring-2 focus:ring-emerald-600 ${
+                      maxDiscountValid ? 'border-stone-300' : 'border-red-400'
+                    }`}
+                  />
+                  <span className="text-sm text-stone-500">%</span>
+                </div>
+              </div>
+            )}
+
+            {!loading && !maxDiscountValid && (
+              <p className="border-t border-red-200 bg-red-50 px-5 py-3 text-sm text-red-700">
+                Enter a number between 0 and 100.
+              </p>
+            )}
+            {!loading && maxDiscountValid && parsedMaxDiscount === 0 && (
+              <p className="border-t border-amber-200 bg-amber-50 px-5 py-3 text-sm text-amber-800">
+                At 0%, every price below the selling price will need a manager.
+              </p>
+            )}
+
+            <div className="flex justify-end gap-2 border-t border-stone-200 bg-stone-50 px-5 py-3">
+              <button
+                type="button"
+                onClick={() => setMaxDiscountPercent(String(savedMaxDiscountPercent))}
+                disabled={loading || discountSaving || maxDiscountPercent === String(savedMaxDiscountPercent)}
+                className={secondaryButton}
+              >
+                Revert
+              </button>
+              <button
+                type="button"
+                onClick={requestMaxDiscountConfirmation}
+                disabled={loading || discountSaving || !maxDiscountChanged}
+                className={primaryButton}
+              >
+                {discountSaving ? 'Saving…' : 'Save'}
               </button>
             </div>
           </div>
