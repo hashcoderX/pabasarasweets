@@ -21,12 +21,29 @@ type ExpenseRow = {
   id: number | string;
   load_id: number;
   expense_date: string;
+  created_at?: string | null;
   expense_type: string;
   amount: number;
   reference?: string | null;
   note?: string | null;
   bill_attachment_name?: string | null;
   bill_attachment_url?: string | null;
+};
+
+/** The expense date is a calendar date (sent as midnight UTC), so read its YYYY-MM-DD part rather than converting time zones. */
+const formatExpenseDate = (value?: string | null): string => {
+  const match = String(value || '').match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!match) return value || '-';
+  const date = new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
+  return date.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
+};
+
+/** When the expense was entered, in the viewer's local time. */
+const formatRecordedTime = (value?: string | null): string => {
+  if (!value) return '';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '';
+  return `Recorded ${date.toLocaleString('en-GB', { day: '2-digit', month: 'short', hour: 'numeric', minute: '2-digit', hour12: true })}`;
 };
 
 const expenseTypeOptions = [
@@ -290,6 +307,7 @@ export default function DistributionDeliveryExpensesPage() {
             id: typeof row.id === 'number' || typeof row.id === 'string' ? row.id : 0,
             load_id: Number(row.load_id || selectedLoadId),
             expense_date: String(row.expense_date || ''),
+            created_at: row.created_at ? String(row.created_at) : null,
             expense_type: String(row.expense_type || 'other'),
             amount: Number(row.amount || 0),
             reference: row.reference ? String(row.reference) : null,
@@ -363,6 +381,7 @@ export default function DistributionDeliveryExpensesPage() {
           id: typeof row.id === 'number' || typeof row.id === 'string' ? row.id : 0,
           load_id: Number(row.load_id || selectedLoadId),
           expense_date: String(row.expense_date || ''),
+          created_at: row.created_at ? String(row.created_at) : null,
           expense_type: String(row.expense_type || 'other'),
           amount: Number(row.amount || 0),
           reference: row.reference ? String(row.reference) : null,
@@ -574,7 +593,12 @@ export default function DistributionDeliveryExpensesPage() {
                 ) : (
                   expenses.map((row) => (
                     <tr key={String(row.id)}>
-                      <td className="px-4 py-2 text-sm text-stone-700">{row.expense_date || '-'}</td>
+                      <td className="px-4 py-2 text-sm text-stone-700">
+                        <div>{formatExpenseDate(row.expense_date)}</div>
+                        {formatRecordedTime(row.created_at) && (
+                          <div className="text-xs text-stone-500">{formatRecordedTime(row.created_at)}</div>
+                        )}
+                      </td>
                       <td className="px-4 py-2 text-sm text-stone-700">{row.expense_type || '-'}</td>
                       <td className="px-4 py-2 text-sm text-stone-700">{row.reference || '-'}</td>
                       <td className="px-4 py-2 text-sm text-stone-700">

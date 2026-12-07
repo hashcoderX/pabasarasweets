@@ -433,6 +433,7 @@ Route::middleware(['auth:sanctum', 'access.policy', 'page.limit', 'throttle:erp-
     Route::apiResource('distribution/dos', \App\Http\Controllers\DistributionDoController::class)->only(['index', 'store', 'show']);
     Route::get('distribution/dos/{do}/receipt', [\App\Http\Controllers\DistributionDoController::class, 'receipt']);
     Route::get('distribution/invoices/{invoice}/receipt', [\App\Http\Controllers\DistributionInvoiceController::class, 'receipt']);
+    Route::get('distribution/customers/{customer}/outstanding', [\App\Http\Controllers\DistributionInvoiceController::class, 'customerOutstanding']);
     Route::apiResource('distribution/invoices', \App\Http\Controllers\DistributionInvoiceController::class);
     Route::apiResource('distribution/returns', \App\Http\Controllers\DistributionReturnController::class);
     Route::get('distribution/payments/pending-bank-transfers', [\App\Http\Controllers\DistributionPaymentController::class, 'pendingBankTransfers']);
