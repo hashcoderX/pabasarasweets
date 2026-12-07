@@ -754,6 +754,31 @@ class DistributionInvoiceController extends Controller
         ]);
     }
 
+    /**
+     * A customer's total outstanding across all their invoices, for the invoice receipt.
+     * Same rule as the aged receivables report: invoices that are not cancelled and not
+     * dispatch orders, balance = total - paid.
+     */
+    public function customerOutstanding(string $customer): JsonResponse
+    {
+        $rows = DB::table('distribution_invoices')
+            ->where('customer_id', (int) $customer)
+            ->where(fn ($q) => $q->whereNull('status')->orWhere('status', '!=', 'cancelled'))
+            ->when(Schema::hasColumn('distribution_invoices', 'is_dispatch_order'), fn ($q) => $q->where(fn ($w) => $w->whereNull('is_dispatch_order')->orWhere('is_dispatch_order', false)))
+            ->whereRaw('(total - paid_amount) > 0.004')
+            ->selectRaw('COUNT(*) as due_invoices, COALESCE(SUM(total - paid_amount), 0) as total_outstanding')
+            ->first();
+
+        return response()->json([
+            'success' => true,
+            'data' => [
+                'customer_id' => (int) $customer,
+                'total_outstanding' => round((float) ($rows->total_outstanding ?? 0), 2),
+                'due_invoices' => (int) ($rows->due_invoices ?? 0),
+            ],
+        ]);
+    }
+
     public function receipt(string $id)
     {
         $invoice = DistributionInvoice::with([

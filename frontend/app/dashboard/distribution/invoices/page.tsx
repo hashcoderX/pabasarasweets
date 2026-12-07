@@ -6,6 +6,9 @@ import { useEffect, useMemo, useState, useRef, type CSSProperties } from 'react'
 import { useRouter } from 'next/navigation';
 import axios from '@/lib/http';
 
+/** Receipt: the Subtotal and Discount rows are hidden on the printed/viewed invoice receipt. Set to true to show them again. */
+const SHOW_RECEIPT_SUBTOTAL_AND_DISCOUNT = false;
+
 interface Customer { id: number; shop_name: string; customer_code: string; route_id?: number | null; }
 interface Item { id: number; name: string; code: string; unit: string; sell_price: number; current_stock: number; }
 
@@ -479,6 +482,8 @@ export default function DistributionInvoicesPage() {
 
   const [viewInvoice, setViewInvoice] = useState<InvoiceRecord | null>(null);
   const [receiptPreviewInvoice, setReceiptPreviewInvoice] = useState<InvoiceRecord | null>(null);
+  /** The customer's total outstanding across all their invoices, shown on the receipt (null while loading or if it failed). */
+  const [receiptCustomerOutstanding, setReceiptCustomerOutstanding] = useState<number | null>(null);
   const [receiptPaperWidth, setReceiptPaperWidth] = useState<'54mm' | '80mm'>('80mm');
   const [receiptCompany, setReceiptCompany] = useState<CompanyProfile>({});
   const [currentPage, setCurrentPage] = useState(1);
@@ -2404,7 +2409,20 @@ export default function DistributionInvoicesPage() {
 
   const openReceiptPreview = (invoice: InvoiceRecord) => {
     setReceiptPreviewInvoice(invoice);
+    setReceiptCustomerOutstanding(null);
     if (!token) return;
+    const receiptCustomerId = Number(invoice.customer_id || 0);
+    if (receiptCustomerId > 0) {
+      void axios.get(`/api/distribution/customers/${receiptCustomerId}/outstanding`, {
+        headers: { Authorization: `Bearer ${token}` },
+        timeout: DEFAULT_API_TIMEOUT_MS,
+      }).then((response) => {
+        const value = Number(response.data?.data?.total_outstanding);
+        if (Number.isFinite(value)) setReceiptCustomerOutstanding(value);
+      }).catch((error) => {
+        console.warn('Could not load customer total outstanding for receipt:', error);
+      });
+    }
     void axios.get('/api/companies', {
       headers: { Authorization: `Bearer ${token}` },
       params: { per_page: 1 },
@@ -6351,13 +6369,16 @@ export default function DistributionInvoicesPage() {
 
                   <div className="receipt-divider" />
                   <section className="receipt-summary">
-                    <p><span>Subtotal</span><strong>{subtotal.toFixed(2)}</strong></p>
-                    {discountAmount > 0 && <p><span>Discount</span><strong>-{discountAmount.toFixed(2)}</strong></p>}
+                    {SHOW_RECEIPT_SUBTOTAL_AND_DISCOUNT && <p><span>Subtotal</span><strong>{subtotal.toFixed(2)}</strong></p>}
+                    {SHOW_RECEIPT_SUBTOTAL_AND_DISCOUNT && discountAmount > 0 && <p><span>Discount</span><strong>-{discountAmount.toFixed(2)}</strong></p>}
                     {effectiveReturnAmount > 0 && <p><span>Return deductions</span><strong>-{effectiveReturnAmount.toFixed(2)}</strong></p>}
                     <p className="receipt-total"><span>Total</span><strong>{total.toFixed(2)}</strong></p>
                     {hasBillToBillEvidence && <p><span>Last Bill Payment</span><strong>{billToBillAppliedPrevious.toFixed(2)}</strong></p>}
                     <p><span>Paid</span><strong>{effectivePaid.toFixed(2)}</strong></p>
                     <p><span>Outstanding</span><strong>{outstanding.toFixed(2)}</strong></p>
+                    {receiptCustomerOutstanding !== null && (
+                      <p className="receipt-customer-outstanding"><span>Total Outstanding</span><strong>{receiptCustomerOutstanding.toFixed(2)}</strong></p>
+                    )}
                   </section>
                   {outstanding > 0 && (
                     <section className="receipt-signature">
@@ -6408,6 +6429,7 @@ export default function DistributionInvoicesPage() {
         .receipt-item > div:last-child { color: #64748b; font-size: 11px; }
         .receipt-summary p { display: flex; justify-content: space-between; margin: 4px 0; }
         .receipt-summary .receipt-total { border-top: 1px solid #0f766e; padding-top: 6px; font-size: 16px; }
+        .receipt-summary .receipt-customer-outstanding { border-top: 1px dashed #94a3b8; padding-top: 6px; font-weight: 700; }
         .receipt-signature { margin-top: 12px; }
         .receipt-signature__title { text-align: center; font-weight: 600; margin-bottom: 8px; }
         .receipt-signature__box {
