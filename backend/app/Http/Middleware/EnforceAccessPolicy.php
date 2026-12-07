@@ -58,6 +58,9 @@ class EnforceAccessPolicy
         '#^purchasing/#' => 'purchasing',
         '#^stock/#' => 'stock',
         '#^(distribution/|orders|sales-targets|delivery-cash-transactions)#' => 'distribution',
+        // Delivery expenses are entered by refs from Distribution > Delivery Expenses, so they follow the
+        // Distribution module, not Vehicle Loading (which is usually turned off for refs).
+        '#^vehicle-loading/loads/\d+/expenses$#' => 'distribution',
         '#^vehicle-loading/#' => 'vehicle-loading',
         '#^(outlets|outlet-pos/)#' => 'outlets',
         '#^(assets|valuation/|liabilities)#' => 'assets',
