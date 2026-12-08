@@ -41,6 +41,9 @@ class DistributionCustomerController extends Controller
                     ->filter()
                     ->unique()
                     ->map(fn ($routeId) => (int) $routeId)
+                    // values() renumbers the keys: after unique() they have gaps, and JSON would then
+                    // send an object instead of a list, which the customers page ignores (empty route list).
+                    ->values()
                     ->toArray();
 
                 if (!empty($allocatedRouteIds)) {
