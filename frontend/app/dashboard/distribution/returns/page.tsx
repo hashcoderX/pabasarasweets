@@ -33,6 +33,7 @@ type PendingOfflineReturnPayload = {
     unit_price: number;
     amount: number;
     is_damaged: boolean;
+    add_to_load?: boolean;
   }>;
   reason: string;
   status: string;
@@ -74,7 +75,13 @@ type ReturnLineItem = {
   quantity: string;
   amount: string;
   return_type: 'damage' | 'exchange';
+  /** After the return: 'load' = back on the load to sell again; 'not_for_sale' = recorded as returned only. */
+  stock_action: ReturnStockAction;
 };
+type ReturnStockAction = 'load' | 'not_for_sale';
+/** Damaged goods are not sold again by default; exchanged goods are. The user can change it per line. */
+const defaultStockAction = (returnType: 'damage' | 'exchange'): ReturnStockAction =>
+  returnType === 'exchange' ? 'load' : 'not_for_sale';
 type SuperAdminModalMode = 'apply' | 'restore' | 'unlock';
 type WidgetVisibilityChange = { widget_key: string; is_visible: boolean };
 
@@ -113,7 +120,7 @@ export default function DistributionReturnsPage() {
   const [isOnline, setIsOnline] = useState(true);
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [returnLineItems, setReturnLineItems] = useState<ReturnLineItem[]>([
-    { lineId: `line-${Date.now()}`, inventory_item_id: '', item_search: '', quantity: '', amount: '', return_type: 'damage' },
+    { lineId: `line-${Date.now()}`, inventory_item_id: '', item_search: '', quantity: '', amount: '', return_type: 'damage', stock_action: 'not_for_sale' },
   ]);
   const [activeItemPickerLineId, setActiveItemPickerLineId] = useState<string | null>(null);
   const [highlightedItemIndex, setHighlightedItemIndex] = useState(-1);
@@ -177,7 +184,7 @@ export default function DistributionReturnsPage() {
       notes: '',
       inventory_item_id: '',
     });
-    setReturnLineItems([{ lineId: `line-${Date.now()}`, inventory_item_id: '', item_search: '', quantity: '', amount: '', return_type: 'damage' }]);
+    setReturnLineItems([{ lineId: `line-${Date.now()}`, inventory_item_id: '', item_search: '', quantity: '', amount: '', return_type: 'damage', stock_action: 'not_for_sale' }]);
     setActiveItemPickerLineId(null);
     setHighlightedItemIndex(-1);
     setCustomerPickerSearch('');
@@ -489,6 +496,12 @@ export default function DistributionReturnsPage() {
       setIsAdminUser(adminUser);
       setIsSalesRefUser(salesRefUser);
 
+      // The ref's current load comes from the server. The browser's saved value is set by the Invoices
+      // page and goes stale when a new load starts (returns were then saved against the previous load).
+      if (!adminUser && employeeId > 0) {
+        void resolveActiveLoadForRef(employeeId);
+      }
+
       const allocatedRouteIds = normalizeRouteIds((profileRoot as { allocated_route_ids?: unknown[] })?.allocated_route_ids);
       setServerAllocatedRouteIds(allocatedRouteIds.length > 0 ? allocatedRouteIds : null);
 
@@ -606,6 +619,35 @@ export default function DistributionReturnsPage() {
 
   const selectedLoadId = Number(selectedLinkedInvoice?.load_id || 0) || null;
   const effectiveReturnLoadId = selectedLoadId ?? fallbackActiveLoadId;
+
+  /**
+   * Picks the ref's load: an open one (pending / in transit) first, newest first; a delivered one only
+   * when nothing is open. Offline, the last saved value stays in use.
+   */
+  const resolveActiveLoadForRef = async (employeeId: number) => {
+    try {
+      const res = await axios.get('/api/vehicle-loading/loads', { headers: { Authorization: `Bearer ${token}` } });
+      const rows: Array<{ id?: unknown; sales_ref_id?: unknown; status?: unknown; load_date?: unknown; created_at?: unknown }> =
+        Array.isArray(res.data) ? res.data : (res.data?.data?.data || res.data?.data || []);
+      const newestFirst = (a: { load_date?: unknown; created_at?: unknown; id?: unknown }, b: { load_date?: unknown; created_at?: unknown; id?: unknown }) =>
+        new Date(String(b.load_date || b.created_at || 0)).getTime() - new Date(String(a.load_date || a.created_at || 0)).getTime()
+        || Number(b.id || 0) - Number(a.id || 0);
+      const mine = rows.filter((load) => Number(load.sales_ref_id || 0) === employeeId);
+      const open = mine.filter((load) => ['pending', 'in_transit'].includes(String(load.status || ''))).sort(newestFirst);
+      const delivered = mine.filter((load) => String(load.status || '') === 'delivered').sort(newestFirst);
+      const loadId = Number((open[0] || delivered[0])?.id || 0);
+
+      if (loadId > 0) {
+        setFallbackActiveLoadId(loadId);
+        localStorage.setItem('distribution_active_load_id', String(loadId));
+      } else {
+        setFallbackActiveLoadId(null);
+        localStorage.removeItem('distribution_active_load_id');
+      }
+    } catch (error) {
+      console.warn('Could not look up the current load; using the last saved one.', error);
+    }
+  };
 
   useEffect(() => {
     const fetchLinkedLoadItems = async () => {
@@ -884,6 +926,8 @@ export default function DistributionReturnsPage() {
         amount,
         unit_price: unitPrice,
         is_damaged: line.return_type === 'damage',
+        // Separate from the return type: whether the goods go back on the load to be sold again.
+        add_to_load: line.stock_action === 'load',
       };
     });
 
@@ -911,7 +955,7 @@ export default function DistributionReturnsPage() {
     const itemReturnsSection = [
       '[ITEM RETURNS]',
       ...normalizedLineItems.map(
-        (line) => `- ${line.quantity.toFixed(2)} x ${line.item_name || line.item_code || '-'} (${line.item_code || '-'}) @ ${line.unit_price.toFixed(2)} => amount ${line.amount.toFixed(2)}${line.is_damaged ? ' [DAMAGED]' : ' [EXCHANGE]'}`
+        (line) => `- ${line.quantity.toFixed(2)} x ${line.item_name || line.item_code || '-'} (${line.item_code || '-'}) @ ${line.unit_price.toFixed(2)} => amount ${line.amount.toFixed(2)}${line.is_damaged ? ' [DAMAGED]' : ' [EXCHANGE]'}${line.add_to_load ? ' [ADDED TO LOAD]' : ' [NOT FOR SALE]'}`
       ),
       '[/ITEM RETURNS]',
     ].join('\n');
@@ -1343,6 +1387,12 @@ export default function DistributionReturnsPage() {
                 <span className="rounded-full border border-stone-200 bg-stone-50 px-2.5 py-1 font-semibold text-stone-700">
                   Qty: {returnLineItems.reduce((sum, line) => sum + Number(line.quantity || 0), 0).toFixed(2)}
                 </span>
+                <span className="rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-1 font-semibold text-emerald-700">
+                  To load: {returnLineItems.filter((line) => line.stock_action === 'load').reduce((sum, line) => sum + Number(line.quantity || 0), 0).toFixed(2)}
+                </span>
+                <span className="rounded-full border border-amber-200 bg-amber-50 px-2.5 py-1 font-semibold text-amber-700">
+                  Not for sale: {returnLineItems.filter((line) => line.stock_action !== 'load').reduce((sum, line) => sum + Number(line.quantity || 0), 0).toFixed(2)}
+                </span>
               </div>
             </div>
 
@@ -1499,7 +1549,7 @@ export default function DistributionReturnsPage() {
                     onClick={() =>
                       setReturnLineItems((prev) => [
                         ...prev,
-                        { lineId: `line-${Date.now()}-${prev.length}`, inventory_item_id: '', item_search: '', quantity: '', amount: '', return_type: 'damage' },
+                        { lineId: `line-${Date.now()}-${prev.length}`, inventory_item_id: '', item_search: '', quantity: '', amount: '', return_type: 'damage', stock_action: 'not_for_sale' },
                       ])
                     }
                     className="rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-700 hover:bg-emerald-100"
@@ -1682,7 +1732,11 @@ export default function DistributionReturnsPage() {
                             setReturnLineItems((prev) =>
                               prev.map((row) =>
                                 row.lineId === line.lineId
-                                  ? { ...row, return_type: e.target.value as 'damage' | 'exchange' }
+                                  ? {
+                                      ...row,
+                                      return_type: e.target.value as 'damage' | 'exchange',
+                                      stock_action: defaultStockAction(e.target.value as 'damage' | 'exchange'),
+                                    }
                                   : row
                               )
                             )
@@ -1706,6 +1760,40 @@ export default function DistributionReturnsPage() {
                         >
                           Remove
                         </button>
+                      </div>
+                      <div className="md:col-span-12">
+                        <p className="mb-1 text-xs font-medium text-stone-700">After return</p>
+                        <div role="radiogroup" aria-label="What to do with the returned goods" className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                          {([
+                            { value: 'load', title: 'Add to load (sell again)', hint: 'Goes back into the vehicle stock and can be sold again. Counted as a return.' },
+                            { value: 'not_for_sale', title: 'Return only (not for sale)', hint: 'Counted as a return. Not added to any stock.' },
+                          ] as const).map((option) => {
+                            const selected = line.stock_action === option.value;
+                            return (
+                              <button
+                                key={option.value}
+                                type="button"
+                                role="radio"
+                                aria-checked={selected}
+                                onClick={() =>
+                                  setReturnLineItems((prev) =>
+                                    prev.map((row) => (row.lineId === line.lineId ? { ...row, stock_action: option.value } : row))
+                                  )
+                                }
+                                className={`rounded-lg border px-3 py-2 text-left transition ${
+                                  selected
+                                    ? option.value === 'load'
+                                      ? 'border-emerald-500 bg-emerald-50 ring-1 ring-emerald-500'
+                                      : 'border-amber-500 bg-amber-50 ring-1 ring-amber-500'
+                                    : 'border-stone-300 bg-white hover:bg-stone-50'
+                                }`}
+                              >
+                                <span className="block text-sm font-semibold text-stone-900">{option.title}</span>
+                                <span className="block text-xs text-stone-500">{option.hint}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
                       </div>
                     </div>
                   ))}

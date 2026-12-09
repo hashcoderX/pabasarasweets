@@ -23,9 +23,11 @@ class DistributionReturn extends Model
         'reason',
         'status',
         'notes',
+        'stock_movements',
     ];
 
     protected $casts = [
+        'stock_movements' => 'array',
         'return_date' => 'date',
         'total_quantity' => 'decimal:2',
         'total_amount' => 'decimal:2',
