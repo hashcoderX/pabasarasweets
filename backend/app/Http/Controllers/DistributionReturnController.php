@@ -88,6 +88,12 @@ class DistributionReturnController extends Controller
             'return_lines.*.unit_price' => 'nullable|numeric|min:0',
             'return_lines.*.amount' => 'nullable|numeric|min:0',
             'return_lines.*.is_damaged' => 'nullable|boolean',
+            // true: put back on the load to sell again; false: recorded as returned, not for sale.
+            // Left out, it follows is_damaged (not damaged = back to the load), as before.
+            'return_lines.*.add_to_load' => 'nullable|boolean',
+            // The invoice form already took this return off the bill (it is in the invoice discount), so
+            // saving the return must not take it off again. Rejecting or deleting it still adds it back.
+            'invoice_already_adjusted' => 'nullable|boolean',
             'reason' => 'nullable|string|max:255',
             'status' => 'nullable|in:pending,approved,rejected',
             'notes' => 'nullable|string',
@@ -142,13 +148,17 @@ class DistributionReturnController extends Controller
             }
 
             $distributionReturn = DistributionReturn::create($returnData);
+            $isActive = ($returnData['status'] ?? 'pending') !== 'rejected';
 
-            if (!empty($payload['returned_inventory_item_id']) && (float) $payload['total_quantity'] > 0) {
-                $inventory = InventoryItem::find($payload['returned_inventory_item_id']);
-                if ($inventory) {
-                    $inventory->current_stock = (float) $inventory->current_stock + (float) $payload['total_quantity'];
-                    $inventory->save();
-                }
+            // Returned goods go back into stock only when the line is marked "add to load" (see restockPlan).
+            // They used to be added to the warehouse as well, which counted them twice once the load was
+            // completed (its balance goes to the warehouse), and also put damaged goods back on sale.
+            $plan = $this->restockPlan($payload, $settlementType);
+            if (Schema::hasColumn('distribution_returns', 'stock_movements')) {
+                $distributionReturn->stock_movements = $isActive ? $this->applyRestock($plan, $loadId) : $plan;
+                $distributionReturn->save();
+            } elseif ($isActive) {
+                $this->applyRestock($plan, $loadId);
             }
 
             if ($settlementType === 'item_exchange' && !empty($payload['exchange_inventory_item_id']) && (float) ($payload['exchange_quantity'] ?? 0) > 0) {
@@ -161,65 +171,7 @@ class DistributionReturnController extends Controller
                 }
             }
 
-            if ($loadId) {
-                $lineEntries = $this->resolveReturnLineEntries($payload);
-
-                if (empty($lineEntries) && !empty($payload['returned_inventory_item_id']) && (float) ($payload['total_quantity'] ?? 0) > 0) {
-                    $fallbackItem = InventoryItem::find($payload['returned_inventory_item_id']);
-                    if ($fallbackItem) {
-                        $qty = (float) ($payload['total_quantity'] ?? 0);
-                        $isDamagedFallback = $settlementType !== 'item_exchange';
-                        $lineEntries[] = [
-                            'item_code' => (string) ($fallbackItem->code ?? ''),
-                            'item_name' => (string) ($fallbackItem->name ?? ''),
-                            'quantity' => $qty,
-                            'unit_price' => $qty > 0 ? ((float) ($payload['total_amount'] ?? 0) / $qty) : 0,
-                            'is_damaged' => $isDamagedFallback,
-                        ];
-                    }
-                }
-
-                foreach ($lineEntries as $entry) {
-                    $isDamaged = filter_var($entry['is_damaged'] ?? false, FILTER_VALIDATE_BOOLEAN);
-                    if ($isDamaged) {
-                        // Damaged returns must not be restored to load availability.
-                        continue;
-                    }
-
-                    $itemCode = trim((string) ($entry['item_code'] ?? ''));
-                    $itemName = trim((string) ($entry['item_name'] ?? ''));
-                    $qty = (float) ($entry['quantity'] ?? 0);
-                    $unitPrice = (float) ($entry['unit_price'] ?? 0);
-
-                    if ($itemCode === '' || $qty <= 0) {
-                        continue;
-                    }
-
-                    $loadItem = LoadItem::where('load_id', (int) $loadId)
-                        ->where('product_code', $itemCode)
-                        ->first();
-
-                    if ($loadItem) {
-                        $loadItem->qty = (float) $loadItem->qty + $qty;
-                        $loadItem->save();
-                        continue;
-                    }
-
-                    LoadItem::create([
-                        'load_id' => (int) $loadId,
-                        'product_code' => $itemCode,
-                        'name' => $itemName !== '' ? $itemName : $itemCode,
-                        'type' => 'finished_product',
-                        'out_price' => max(0, $unitPrice),
-                        'sell_price' => max(0, $unitPrice),
-                        'qty' => $qty,
-                        // Return-only items were not part of the original load.
-                        'loaded_qty' => 0,
-                    ]);
-                }
-            }
-
-            if (!empty($payload['distribution_invoice_id'])) {
+            if ($isActive && !empty($payload['distribution_invoice_id']) && empty($payload['invoice_already_adjusted'])) {
                 $this->applyToInvoice((int) $payload['distribution_invoice_id'], $settlementType, $settlementAmount, 1);
             }
 
@@ -288,14 +240,28 @@ class DistributionReturnController extends Controller
         }
 
         $validated = $validator->validated();
-        DB::transaction(function () use ($distributionReturn, $validated) {
-            $wasActive = $distributionReturn->status !== 'rejected';
-            $distributionReturn->update($validated);
-            $isActive = $distributionReturn->status !== 'rejected';
-            if ($wasActive !== $isActive && $distributionReturn->distribution_invoice_id) {
-                $this->applyToInvoice((int) $distributionReturn->distribution_invoice_id, (string) $distributionReturn->settlement_type, (float) $distributionReturn->settlement_amount, $isActive ? 1 : -1);
-            }
-        });
+        try {
+            DB::transaction(function () use ($distributionReturn, $validated) {
+                $wasActive = $distributionReturn->status !== 'rejected';
+                $distributionReturn->update($validated);
+                $isActive = $distributionReturn->status !== 'rejected';
+                if ($wasActive === $isActive) {
+                    return;
+                }
+                if ($distributionReturn->distribution_invoice_id) {
+                    $this->applyToInvoice((int) $distributionReturn->distribution_invoice_id, (string) $distributionReturn->settlement_type, (float) $distributionReturn->settlement_amount, $isActive ? 1 : -1);
+                }
+                // Rejecting takes the restocked goods back out; approving a rejected return puts them back.
+                if (is_array($distributionReturn->stock_movements)) {
+                    $distributionReturn->stock_movements = $isActive
+                        ? $this->applyRestock($distributionReturn->stock_movements, $distributionReturn->load_id ? (int) $distributionReturn->load_id : null)
+                        : $this->reverseRestock($distributionReturn->stock_movements, (string) $distributionReturn->return_number);
+                    $distributionReturn->save();
+                }
+            });
+        } catch (\RuntimeException $e) {
+            return response()->json(['success' => false, 'message' => $e->getMessage()], 422);
+        }
 
         return response()->json([
             'success' => true,
@@ -320,12 +286,21 @@ class DistributionReturnController extends Controller
             ], 404);
         }
 
-        DB::transaction(function () use ($distributionReturn) {
-            if ($distributionReturn->distribution_invoice_id && $distributionReturn->status !== 'rejected') {
-                $this->applyToInvoice((int) $distributionReturn->distribution_invoice_id, (string) $distributionReturn->settlement_type, (float) $distributionReturn->settlement_amount, -1);
-            }
-            $distributionReturn->delete();
-        });
+        try {
+            DB::transaction(function () use ($distributionReturn) {
+                if ($distributionReturn->status !== 'rejected') {
+                    if ($distributionReturn->distribution_invoice_id) {
+                        $this->applyToInvoice((int) $distributionReturn->distribution_invoice_id, (string) $distributionReturn->settlement_type, (float) $distributionReturn->settlement_amount, -1);
+                    }
+                    if (is_array($distributionReturn->stock_movements)) {
+                        $this->reverseRestock($distributionReturn->stock_movements, (string) $distributionReturn->return_number);
+                    }
+                }
+                $distributionReturn->delete();
+            });
+        } catch (\RuntimeException $e) {
+            return response()->json(['success' => false, 'message' => $e->getMessage()], 422);
+        }
 
         return response()->json([
             'success' => true,
@@ -361,6 +336,166 @@ class DistributionReturnController extends Controller
             $invoice->status = 'pending';
         }
         $invoice->save();
+    }
+
+    /**
+     * The lines to put back into stock: only those marked "add to load". Lines marked "return only
+     * (not for sale)" are still counted as returned (the notes and the load summary carry them) but
+     * never touch stock. Each planned line has applied = false until applyRestock moves it.
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    private function restockPlan(array $payload, string $settlementType): array
+    {
+        $entries = $this->resolveReturnLineEntries($payload);
+
+        // Old single-item form: no lines, only the returned item. Exchanges went back on the load.
+        if (empty($entries) && !empty($payload['returned_inventory_item_id']) && (float) ($payload['total_quantity'] ?? 0) > 0) {
+            $item = InventoryItem::find($payload['returned_inventory_item_id']);
+            if ($item) {
+                $entries[] = [
+                    'inventory_item_id' => (int) $item->id,
+                    'item_code' => (string) ($item->code ?? ''),
+                    'item_name' => (string) ($item->name ?? ''),
+                    'quantity' => (float) $payload['total_quantity'],
+                    'unit_price' => (float) ($payload['total_amount'] ?? 0) / (float) $payload['total_quantity'],
+                    'add_to_load' => $settlementType === 'item_exchange',
+                ];
+            }
+        }
+
+        $plan = [];
+        foreach ($entries as $entry) {
+            $addToLoad = array_key_exists('add_to_load', $entry) && $entry['add_to_load'] !== null
+                ? filter_var($entry['add_to_load'], FILTER_VALIDATE_BOOLEAN)
+                : !filter_var($entry['is_damaged'] ?? false, FILTER_VALIDATE_BOOLEAN);
+            $code = trim((string) ($entry['item_code'] ?? ''));
+            $qty = round((float) ($entry['quantity'] ?? 0), 2);
+            if (!$addToLoad || $code === '' || $qty <= 0) {
+                continue;
+            }
+
+            $plan[] = [
+                'inventory_item_id' => !empty($entry['inventory_item_id']) ? (int) $entry['inventory_item_id'] : null,
+                'item_code' => $code,
+                'item_name' => trim((string) ($entry['item_name'] ?? '')) ?: $code,
+                'quantity' => $qty,
+                'unit_price' => max(0, round((float) ($entry['unit_price'] ?? 0), 2)),
+                'target' => null,
+                'load_item_id' => null,
+                'applied' => false,
+            ];
+        }
+
+        return $plan;
+    }
+
+    /**
+     * Puts the planned lines back into stock: onto the load while it is still out (so the ref can sell
+     * them again), otherwise (no load, or the load is already completed) into the main store, which is
+     * where a completed load's balance goes. Returns the lines with where each one went.
+     */
+    private function applyRestock(array $plan, ?int $loadId): array
+    {
+        $load = $loadId ? Load::query()->lockForUpdate()->find($loadId) : null;
+        $loadOpen = $load && !in_array((string) $load->status, ['delivered', 'cancelled'], true);
+
+        foreach ($plan as $i => $line) {
+            if (!empty($line['applied'])) {
+                continue;
+            }
+            $qty = (float) $line['quantity'];
+
+            if ($loadOpen) {
+                $loadItem = LoadItem::query()->where('load_id', $load->id)->where('product_code', $line['item_code'])->lockForUpdate()->first();
+                if ($loadItem) {
+                    $loadItem->qty = round((float) $loadItem->qty + $qty, 2);
+                    $loadItem->save();
+                } else {
+                    $loadItem = LoadItem::create([
+                        'load_id' => $load->id,
+                        'product_code' => $line['item_code'],
+                        'name' => $line['item_name'],
+                        'type' => 'finished_product',
+                        'out_price' => $line['unit_price'],
+                        'sell_price' => $line['unit_price'],
+                        'qty' => $qty,
+                        // Not part of the original load: shows as Return, not as Loaded.
+                        'loaded_qty' => 0,
+                    ]);
+                }
+                $plan[$i] = array_merge($line, ['target' => 'load', 'load_item_id' => $loadItem->id, 'applied' => true]);
+                continue;
+            }
+
+            $inventory = $this->findInventory($line);
+            if (!$inventory) {
+                // Nothing in the main store to put it on; leave it unapplied rather than guess.
+                continue;
+            }
+            $inventory->current_stock = round((float) $inventory->current_stock + $qty, 2);
+            $inventory->save();
+            $plan[$i] = array_merge($line, ['target' => 'warehouse', 'inventory_item_id' => $inventory->id, 'applied' => true]);
+        }
+
+        return $plan;
+    }
+
+    /**
+     * Takes restocked goods back out (return deleted or rejected). Refuses when they have already been
+     * sold again, so stock never goes below zero; the user must first undo that sale.
+     */
+    private function reverseRestock(array $movements, string $returnNumber): array
+    {
+        foreach ($movements as $i => $line) {
+            if (empty($line['applied'])) {
+                continue;
+            }
+            $qty = (float) $line['quantity'];
+            $name = (string) ($line['item_name'] ?? $line['item_code'] ?? 'item');
+
+            $loadItem = null;
+            if (($line['target'] ?? null) === 'load' && !empty($line['load_item_id'])) {
+                $loadItem = LoadItem::query()->lockForUpdate()->find($line['load_item_id']);
+                $load = $loadItem ? Load::find($loadItem->load_id) : null;
+                // A completed load has moved its balance to the main store: take it back from there.
+                if ($load && in_array((string) $load->status, ['delivered', 'cancelled'], true)) {
+                    $loadItem = null;
+                    $line['target'] = 'warehouse';
+                }
+            }
+
+            if ($loadItem) {
+                if ((float) $loadItem->qty + 0.0001 < $qty) {
+                    throw new \RuntimeException("Can't undo return {$returnNumber}: only " . number_format((float) $loadItem->qty, 2) . " of {$name} is left on the load, but the return added " . number_format($qty, 2) . '. Some were sold again.');
+                }
+                $loadItem->qty = round((float) $loadItem->qty - $qty, 2);
+                $loadItem->save();
+            } else {
+                $inventory = $this->findInventory($line);
+                if (!$inventory || (float) $inventory->current_stock + 0.0001 < $qty) {
+                    throw new \RuntimeException("Can't undo return {$returnNumber}: the main store has only " . number_format((float) ($inventory->current_stock ?? 0), 2) . " of {$name}, but the return added " . number_format($qty, 2) . '.');
+                }
+                $inventory->current_stock = round((float) $inventory->current_stock - $qty, 2);
+                $inventory->save();
+            }
+
+            $movements[$i] = array_merge($line, ['applied' => false]);
+        }
+
+        return $movements;
+    }
+
+    private function findInventory(array $line): ?InventoryItem
+    {
+        if (!empty($line['inventory_item_id'])) {
+            $item = InventoryItem::query()->lockForUpdate()->find($line['inventory_item_id']);
+            if ($item) {
+                return $item;
+            }
+        }
+
+        return InventoryItem::query()->where('code', $line['item_code'])->lockForUpdate()->first();
     }
 
     private function resolveReturnLineEntries(array $payload): array

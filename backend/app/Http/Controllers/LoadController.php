@@ -294,7 +294,9 @@ class LoadController extends Controller
         }
 
         $invoiceQuery = DistributionInvoice::with(['customer:id,shop_name,customer_code,route_id', 'items'])
-            ->whereNotIn('status', ['cancelled', 'deleted']);
+            ->whereNotIn('status', ['cancelled', 'deleted'])
+            // Dispatch orders are proforma, not sales; the invoice made from a DO is counted instead.
+            ->when(Schema::hasColumn('distribution_invoices', 'is_dispatch_order'), fn ($q) => $q->where(fn ($w) => $w->whereNull('is_dispatch_order')->orWhere('is_dispatch_order', false)));
 
         if (Schema::hasColumn('distribution_invoices', 'load_id')) {
             // Primary source: invoices explicitly linked to this load.
@@ -359,22 +361,35 @@ class LoadController extends Controller
 
         $cheques = $payments->where('payment_method', 'check')->values();
 
-        // Aggregate item-level sales from invoices (quantity and value) keyed by item_code
+        // Returns deducted from a bill reduce that invoice's total. They are reported as returns, so they are
+        // added back here to keep them out of the bill-discount share (otherwise they would be counted twice).
+        $billDeductedReturnsByInvoice = $invoiceIds->isEmpty() ? collect() : \App\Models\DistributionReturn::query()
+            ->whereIn('distribution_invoice_id', $invoiceIds->all())
+            ->whereIn('settlement_type', ['bill_deduction', 'cash_refund'])
+            ->where(fn ($q) => $q->whereNull('status')->orWhere('status', '!=', 'rejected'))
+            ->groupBy('distribution_invoice_id')
+            ->selectRaw('distribution_invoice_id, SUM(settlement_amount) as amount')
+            ->pluck('amount', 'distribution_invoice_id');
+
+        // Aggregate item-level sales from invoices (quantity and value) keyed by item_code.
+        // Invoice lines store unit_price AFTER the line discount and `discount` PER UNIT, so a line's net
+        // value is quantity x unit_price (its line_total). Only a bill-level discount is left to share out:
+        // the gap between the lines' net and the invoice total (with bill-deducted returns added back).
         $itemSales = [];
         foreach ($invoices as $invoice) {
-            $invoiceDiscount = (float) ($invoice->discount ?? 0);
             $lineValueMap = [];
             $invoiceLineNetBeforeHeaderDiscount = 0.0;
 
             foreach ($invoice->items as $item) {
                 $itemId = (int) ($item->id ?? 0);
-                $grossLineValue = (float) $item->quantity * (float) $item->unit_price;
-                $itemLevelDiscount = (float) ($item->discount ?? 0);
-                $lineValueAfterItemDiscount = max(0, $grossLineValue - $itemLevelDiscount);
+                $lineValueAfterItemDiscount = max(0, (float) $item->quantity * (float) $item->unit_price);
 
                 $lineValueMap[$itemId] = $lineValueAfterItemDiscount;
                 $invoiceLineNetBeforeHeaderDiscount += $lineValueAfterItemDiscount;
             }
+
+            $invoiceTarget = (float) $invoice->total + (float) ($billDeductedReturnsByInvoice[$invoice->id] ?? 0);
+            $invoiceDiscount = max(0, $invoiceLineNetBeforeHeaderDiscount - $invoiceTarget);
 
             foreach ($invoice->items as $item) {
                 $code = $item->item_code;
@@ -554,7 +569,10 @@ class LoadController extends Controller
             $netQty = (float) $row['sold_qty'] - (float) $row['return_qty'];
             $netValue = (float) $row['sold_value'] - (float) $row['return_value'];
             $costPerUnit = $loadItem ? (float) $loadItem->out_price : 0.0;
-            $costValue = $costPerUnit * $netQty;
+            // Cost of the goods sold on this load. Returned goods are not sold goods: costing them as
+            // negative sales gave a return-only item a negative cost and a large false profit. The return's
+            // value still reduces net value (and profit), so this figure is on the safe side.
+            $costValue = $costPerUnit * (float) $row['sold_qty'];
             $profit = $netValue - $costValue;
 
             $row['net_qty'] = $netQty;

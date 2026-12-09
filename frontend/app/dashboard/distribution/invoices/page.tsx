@@ -1193,6 +1193,8 @@ export default function DistributionInvoicesPage() {
                 total_amount: rp.total_amount,
                 settlement_type: rp.settlement_type,
                 settlement_amount: rp.settlement_amount,
+                // The invoice already has the deducted return in its discount; don't deduct it again.
+                invoice_already_adjusted: rp.settlement_type === 'bill_deduction',
                 exchange_inventory_item_id: rp.exchange_inventory_item_id,
                 exchange_quantity: rp.exchange_quantity,
                 return_lines: rp.return_lines || [],
@@ -3371,6 +3373,8 @@ export default function DistributionInvoicesPage() {
             total_amount: totalReturnValue,
             settlement_type: inlineReturnMode === 'deduct' ? 'bill_deduction' : 'item_exchange',
             settlement_amount: inlineReturnMode === 'deduct' ? totalReturnValue : 0,
+            // The invoice just saved already has this return in its discount; don't deduct it again.
+            invoice_already_adjusted: inlineReturnMode === 'deduct',
             exchange_inventory_item_id: null,
             exchange_quantity: 0,
             return_lines: returnLines.map((line) => ({
