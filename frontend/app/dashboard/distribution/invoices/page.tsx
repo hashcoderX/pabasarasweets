@@ -3350,7 +3350,13 @@ export default function DistributionInvoicesPage() {
               : `Auto payment from invoice ${savedInvoice.invoice_number}`,
           }));
           if (paymentRows.some((payment) => !payment.distribution_invoice_id)) throw new Error('Missing target invoice for payment.');
-          await axios.post('/api/distribution/payments/bulk', { payments: paymentRows }, { headers: { Authorization: `Bearer ${token}` } });
+          // Editing with a new payment for this invoice: it replaces the payment saved with the invoice before,
+          // instead of being added on top of it (which double-counted the paid amount).
+          const replacesInvoicePayment = isEditing && paymentPayloads.some((payment) => !payment.target_invoice_id);
+          await axios.post('/api/distribution/payments/bulk', {
+            payments: paymentRows,
+            ...(replacesInvoicePayment ? { replace_invoice_payments: savedInvoice.id } : {}),
+          }, { headers: { Authorization: `Bearer ${token}` } });
           savedPaymentEntries = paymentPayloads;
         } catch (paymentError: unknown) {
           console.error('Failed to record payment for invoice:', paymentError);
