@@ -494,6 +494,8 @@ class DistributionPaymentController extends Controller
             'payments.*.bank_name' => 'nullable|string|max:255',
             'payments.*.status' => 'nullable|in:received,cleared,bounced,pending,returned,closed',
             'payments.*.notes' => 'nullable|string',
+            // Set when an invoice is edited with a new payment: that payment replaces the one the invoice form saved before.
+            'replace_invoice_payments' => 'nullable|exists:distribution_invoices,id',
         ]);
 
         if ($validator->fails()) {
@@ -505,6 +507,11 @@ class DistributionPaymentController extends Controller
         }
 
         $payments = DB::transaction(function () use ($validator, $request) {
+            $replaceInvoiceId = (int) ($validator->validated()['replace_invoice_payments'] ?? 0);
+            if ($replaceInvoiceId > 0) {
+                $this->removeInvoiceFormPayments($replaceInvoiceId);
+            }
+
             return collect($validator->validated()['payments'])
                 ->map(fn (array $payload) => $this->createPayment($payload, $request))
                 ->values();
@@ -536,6 +543,38 @@ class DistributionPaymentController extends Controller
             'data' => $payment,
             'message' => 'Distribution payment retrieved successfully',
         ]);
+    }
+
+    /**
+     * Removes the payments the invoice form recorded on this invoice ("Auto payment from invoice ..."),
+     * reversing their invoice, customer and bank effects. Payments taken later (receipts, settlements
+     * from other invoices) are kept. Each removed payment is copied to the audit log.
+     */
+    private function removeInvoiceFormPayments(int $invoiceId): void
+    {
+        $payments = DistributionPayment::query()
+            ->where('distribution_invoice_id', $invoiceId)
+            ->where('notes', 'like', 'Auto payment from invoice %')
+            ->lockForUpdate()
+            ->get();
+
+        foreach ($payments as $payment) {
+            \App\Support\Audit::record(
+                'deleted',
+                $payment,
+                'Replaced customer payment when the invoice was edited',
+                $payment->toArray(),
+                null,
+                'Invoice edited with a new payment'
+            );
+
+            if ((string) $payment->payment_method === 'bank_transfer') {
+                $this->reverseBankTransferPosting($payment);
+            }
+
+            $this->revertCustomerAndInvoiceAmounts($payment);
+            $payment->delete();
+        }
     }
 
     private function createPayment(array $payload, Request $request): DistributionPayment
